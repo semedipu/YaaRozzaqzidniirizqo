@@ -7,7 +7,7 @@ on:
 # ANTRIAN WORKFLOW
 # ============================================================
 concurrency:
-  group: um2-workflow-queue
+  group: yaarozzaq-workflow-queue
   cancel-in-progress: false
   queue: max
 
