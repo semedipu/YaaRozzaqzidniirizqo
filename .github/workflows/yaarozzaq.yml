@@ -211,11 +211,10 @@ jobs:
           waiting_logged = set()
 
           def is_files_ready(path_folder):
-              """Cek apakah sm.py, session, dan proxy_auth_plugin sudah ada."""
+              """Cek apakah sm.py dan session.json sudah ada."""
               sm_ok = os.path.exists(os.path.join(path_folder, "sm.py"))
-              session_ok = os.path.exists(os.path.join(path_folder, "session"))
-              proxy_auth_ok = os.path.exists(os.path.join(path_folder, "proxy_auth_plugin"))
-              return sm_ok, session_ok, proxy_auth_ok
+              session_ok = os.path.exists(os.path.join(path_folder, "session.json"))
+              return sm_ok, session_ok
 
           def stop_all_bots():
               """Mematikan seluruh bot yang sedang berjalan secara bersih."""
@@ -323,12 +322,12 @@ jobs:
                           path_folder = os.path.dirname(f)
                           nama_akun = os.path.basename(path_folder)
                           
-                          sm_ok, session_ok, proxy_auth_ok = is_files_ready(path_folder)
+                          sm_ok, session_ok = is_files_ready(path_folder)
 
-                          # Jika belum ada session atau proxy_auth_plugin, tunggu real-time
-                          if not (session_ok and proxy_auth_ok):
+                          # Jika belum ada session.json, tunggu real-time
+                          if not session_ok:
                               if nama_akun in active_bots:
-                                  safe_print(f"\n🛑 [SISTEM] File session/proxy_auth_plugin '{nama_akun}' HILANG! Mematikan bot...")
+                                  safe_print(f"\n🛑 [SISTEM] File session.json '{nama_akun}' HILANG! Mematikan bot...")
                                   active_bots[nama_akun]['stop_event'].set()
                                   proc = active_bots[nama_akun].get('process')
                                   if proc and proc.poll() is None:
@@ -337,13 +336,13 @@ jobs:
                                   del active_bots[nama_akun]
 
                               if nama_akun not in waiting_logged:
-                                  safe_print(f"⏳ [WAITING] Akun '{nama_akun}': menunggu file 'session' & 'proxy_auth_plugin'...")
+                                  safe_print(f"⏳ [WAITING] Akun '{nama_akun}': menunggu file 'session.json'...")
                                   waiting_logged.add(nama_akun)
                               continue
 
-                          # Jika sudah lengkap kedua file tersebut
+                          # Jika sudah lengkap
                           if nama_akun in waiting_logged:
-                              safe_print(f"✅ [READY] Akun '{nama_akun}': file 'session' & 'proxy_auth_plugin' terdeteksi!")
+                              safe_print(f"✅ [READY] Akun '{nama_akun}': file 'session.json' terdeteksi!")
                               waiting_logged.remove(nama_akun)
 
                           if nama_akun not in active_bots:
@@ -362,10 +361,10 @@ jobs:
                           
                           folder_path = os.path.join(target_dir, nama_akun)
                           folder_exists = os.path.exists(folder_path)
-                          sm_ok, session_ok, proxy_auth_ok = is_files_ready(folder_path) if folder_exists else (False, False, False)
+                          sm_ok, session_ok = is_files_ready(folder_path) if folder_exists else (False, False)
                           
-                          if not folder_exists or not (session_ok and proxy_auth_ok):
-                              reason = "Folder DIHAPUS" if not folder_exists else "File session/proxy_auth_plugin DIHAPUS"
+                          if not folder_exists or not session_ok:
+                              reason = "Folder DIHAPUS" if not folder_exists else "File session.json DIHAPUS"
                               safe_print(f"\n🛑 [SISTEM] Akun '{nama_akun}': {reason}! Mematikan bot...")
                               active_bots[nama_akun]['stop_event'].set()
                               
