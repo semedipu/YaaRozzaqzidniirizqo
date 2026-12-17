@@ -1,0 +1,475 @@
+name: "yaarozzaq_2"
+
+on:
+  workflow_dispatch:
+
+# ============================================================
+# ANTRIAN WORKFLOW
+# ============================================================
+concurrency:
+  group: yaarozzaq-workflow-queue
+  cancel-in-progress: false
+  queue: max
+
+# ============================================================
+# JOBS
+# ============================================================
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+          - '9'
+          - '10'
+          - '11'
+          - '12'
+          - '13'
+          - '14'
+          - '15'
+          - '16'
+          - '17'
+          - '18'
+          - '19'
+          - '20'
+
+    steps:
+      # ============================================================
+      # CHECKOUT & PYTHON
+      # ============================================================
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      # ============================================================
+      # INSTALL SYSTEM PACKAGES
+      # ============================================================
+      - name: Install Google Chrome & Rclone System
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y wget curl rclone fuse3
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
+          fi
+          sudo rm -f /usr/bin/chromedriver
+          google-chrome --version || true
+          rclone version
+
+      # ============================================================
+      # PYTHON PACKAGES
+      # ============================================================
+      - name: Install Python Packages
+        run: |
+          set -e
+          python -m pip install --upgrade pip
+          pip install requests selenium selenium-stealth colorama certifi urllib3
+
+      # ============================================================
+      # SETUP RCLONE GOOGLE DRIVE
+      # ============================================================
+      - name: Setup Rclone Google Drive
+        env:
+          RAW_GCP_KEY: ${{ secrets.GCP_SA_KEY }}
+          RAW_DRIVE_ID: ${{ secrets.DRIVE_FILE_ID }}
+        run: |
+          set -e
+          mkdir -p /home/runner/.config/rclone
+          printf '%s' "$RAW_GCP_KEY" | base64 -w 0 > /tmp/sa_b64.txt
+
+          python3 <<'PYTHON'
+          import base64, json, os, re, sys
+          with open("/tmp/sa_b64.txt", "r", encoding="utf-8") as f:
+              b64_str = f.read().strip()
+          raw_json_bytes = base64.b64decode(b64_str)
+          raw_json_str = raw_json_bytes.decode("utf-8")
+          try:
+              data = json.loads(raw_json_str)
+          except:
+              data = json.loads(raw_json_str.replace("\\\\n", "\\n"))
+          if "\\n" in data["private_key"]:
+              data["private_key"] = data["private_key"].replace("\\n", "\n")
+          sa_path = "/home/runner/.config/rclone/sa.json"
+          with open(sa_path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+
+          raw_id = os.environ.get("RAW_DRIVE_ID", "").strip()
+          if "/folders/" in raw_id:
+              clean_id = raw_id.split("/folders/", 1)[1].split("?", 1)[0].split("/", 1)[0]
+          elif "id=" in raw_id:
+              match = re.search(r"[?&]id=([^&]+)", raw_id)
+              clean_id = match.group(1) if match else raw_id
+          else:
+              clean_id = raw_id.split("?", 1)[0].rstrip("/")
+
+          rclone_conf = f"""[gdrive]
+          type = drive
+          scope = drive
+          service_account_file = {sa_path}
+          root_folder_id = {clean_id}
+          """
+          with open("/home/runner/.config/rclone/rclone.conf", "w", encoding="utf-8") as f:
+              f.write(rclone_conf)
+          print("[+] Rclone config OK")
+          PYTHON
+
+          chmod 600 /home/runner/.config/rclone/sa.json
+          chmod 600 /home/runner/.config/rclone/rclone.conf
+          rclone listremotes
+
+      # ============================================================
+      # MOUNT GOOGLE DRIVE (REAL-TIME WRITE BACK 5 SECONDS)
+      # ============================================================
+      - name: Mount Folder SF
+        run: |
+          set -e
+          mkdir -p ./drive_sf
+          rclone mount gdrive: ./drive_sf \
+            --vfs-cache-mode full \
+            --vfs-write-back 5s \
+            --vfs-cache-max-size 2G \
+            --dir-cache-time 10s \
+            --poll-interval 10s \
+            --daemon
+          sleep 5
+          if mountpoint -q ./drive_sf; then
+            echo "[+] Google Drive berhasil di-mount dengan mode penulisan Real-Time"
+          else
+            echo "[!] ERROR: Google Drive gagal di-mount!"
+            exit 1
+          fi
+
+      # ============================================================
+      # RUN BOTS (LIVE MONITOR - TIMEOUT 5h 50m)
+      # ============================================================
+      - name: Run All Subfolder Bots (Live Monitor)
+        env:
+          TARGET_FOLDER: ${{ matrix.target }}
+        run: |
+          set +e
+
+          timeout 350m python3 <<'PYTHON'
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+          import threading
+          import glob
+          from collections import deque
+          from datetime import datetime, timezone, timedelta
+          from concurrent.futures import ThreadPoolExecutor
+
+          # ============================================================
+          # KONFIGURASI LOG
+          # ============================================================
+          MAX_BUFFER_LINES = 40          # hanya simpan 40 baris terakhir di memori
+          SNAPSHOT_INTERVAL_SEC = 300    # cetak snapshot tiap 5 menit (ubah ke 60 kalau mau lebih live)
+          ENABLE_SNAPSHOT = True         # False = hanya cetak snapshot terakhir saat selesai
+
+          # Zona Waktu Indonesia Barat (WIB = UTC + 7 Jam)
+          WIB_TZ = timezone(timedelta(hours=7))
+
+          def get_wib_now():
+              return datetime.now(WIB_TZ)
+
+          def is_maintenance_time():
+              """Maintenance Harian: Jam 08:00 WIB s/d 08:30 WIB."""
+              now_wib = get_wib_now()
+              curr_time = now_wib.time()
+              start_maint = datetime.strptime("08:00", "%H:%M").time()
+              end_maint = datetime.strptime("08:30", "%H:%M").time()
+              return start_maint <= curr_time <= end_maint
+
+          def handle_sigterm(signum, frame):
+              print("\n[+] Batas waktu 350 menit tercapai. Menghentikan semua bot...")
+              global shutdown_flag
+              shutdown_flag = True
+              raise KeyboardInterrupt
+          signal.signal(signal.SIGTERM, handle_sigterm)
+
+          shutdown_flag = False
+          target = os.environ.get("TARGET_FOLDER", "1")
+          target_dir = os.path.join("./drive_sf", target)
+
+          print("=" * 60)
+          print(f"TARGET MATRIX : {target}")
+          print(f"TARGET FOLDER : {target_dir}")
+          print("=" * 60)
+
+          print_lock = threading.Lock()
+          def safe_print(*args, **kwargs):
+              with print_lock: print(*args, **kwargs, flush=True)
+
+          # Buffer global 40 baris terakhir (dari output semua bot)
+          recent_lock = threading.Lock()
+          recent_lines = deque(maxlen=MAX_BUFFER_LINES)
+
+          def buffer_line(text):
+              with recent_lock:
+                  recent_lines.append(text)
+
+          active_bots = {}
+          waiting_logged = set()
+
+          def is_files_ready(path_folder):
+              """Cek apakah sm.py dan session.json sudah ada."""
+              sm_ok = os.path.exists(os.path.join(path_folder, "sm.py"))
+              session_ok = os.path.exists(os.path.join(path_folder, "session.json"))
+              return sm_ok, session_ok
+
+          def stop_all_bots():
+              """Mematikan seluruh bot yang sedang berjalan secara bersih."""
+              for nama_akun in list(active_bots.keys()):
+                  data = active_bots.get(nama_akun)
+                  if data:
+                      data['stop_event'].set()
+                      proc = data.get('process')
+                      if proc and proc.poll() is None:
+                          try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                          except: pass
+              active_bots.clear()
+
+          def bot_worker(path_file, stop_event):
+              path_folder = os.path.dirname(path_file)
+              nama_akun = os.path.basename(path_folder)
+
+              # Menjalankan sm.py dengan loop auto-restart
+              cmd = (
+                  "echo '[+] Menunggu 5 menit sebelum menjalankan sm.py...'; "
+                  "sleep 300; "
+                  "while true; do "
+                  "python3 sm.py; "
+                  "EXIT_CODE=$?; "
+                  f'echo "[!] Bot di {nama_akun} berhenti dengan code $EXIT_CODE"; '
+                  'echo "[!] Restart dalam 5 detik..."; '
+                  "sleep 5; "
+                  "done"
+              )
+
+              while not stop_event.is_set() and not shutdown_flag:
+                  try:
+                      proses = subprocess.Popen(
+                          cmd,
+                          shell=True,
+                          cwd=path_folder,
+                          executable="/bin/bash",
+                          start_new_session=True,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True,
+                          bufsize=1,
+                          universal_newlines=True
+                      )
+                      active_bots[nama_akun]['process'] = proses
+
+                      for line in iter(proses.stdout.readline, ''):
+                          if stop_event.is_set() or shutdown_flag:
+                              try: os.killpg(os.getpgid(proses.pid), signal.SIGTERM)
+                              except: pass
+                              break
+                          if not line: break
+                          # Tidak langsung dicetak ke log workflow.
+                          # Simpan ke buffer 40 baris terakhir.
+                          buffer_line(f"[{nama_akun}] {line.rstrip()}")
+
+                      exit_code = proses.wait()
+                      if stop_event.is_set() or shutdown_flag:
+                          break
+
+                  except Exception as e:
+                      safe_print(f"❌ [{nama_akun}] Error: {e}")
+                      stop_event.wait(10)
+
+          def snapshot_loop():
+              """Thread yang mencetak snapshot 40 baris terakhir secara periodik."""
+              last_text = None
+              while not shutdown_flag:
+                  for _ in range(SNAPSHOT_INTERVAL_SEC):
+                      if shutdown_flag:
+                          return
+                      time.sleep(1)
+
+                  if shutdown_flag or not ENABLE_SNAPSHOT:
+                      continue
+
+                  with recent_lock:
+                      lines = list(recent_lines)
+
+                  active_count = len(active_bots)
+                  now_str = get_wib_now().strftime("%H:%M:%S")
+                  current_text = "\n".join(lines)
+
+                  if lines and current_text != last_text:
+                      safe_print(f"\n===== SNAPSHOT {now_str} WIB | Active bots: {active_count} | Last {len(lines)} lines =====")
+                      for ln in lines:
+                          safe_print(ln)
+                      safe_print("===== END SNAPSHOT =====")
+                      last_text = current_text
+                  else:
+                      safe_print(f"[HEARTBEAT {now_str} WIB] Active bots: {active_count} | tidak ada output baru")
+
+          if __name__ == "__main__":
+              print(f"👀 SISTEM MONITOR GITHUB ACTIONS AKTIF UNTUK FOLDER {target}!\n")
+              print(f"ℹ️  Log bot dibuffer: hanya {MAX_BUFFER_LINES} baris terakhir yang ditampilkan per snapshot.\n")
+              executor = ThreadPoolExecutor(max_workers=20)
+              last_reset_date = None
+
+              snapshot_thread = threading.Thread(target=snapshot_loop, daemon=True)
+              snapshot_thread.start()
+
+              try:
+                  while not shutdown_flag:
+                      now_wib = get_wib_now()
+
+                      # ------------------------------------------------------------
+                      # 1. PENGECEKAN MAINTENANCE HARIAN (08:00 - 08:30 WIB)
+                      # ------------------------------------------------------------
+                      if is_maintenance_time():
+                          if active_bots:
+                              safe_print(f"\n[MAINTENANCE HARIAN] Jam {now_wib.strftime('%H:%M:%S')} WIB. Mematikan seluruh bot untuk Standby...")
+                              stop_all_bots()
+
+                          safe_print(f"[MAINTENANCE HARIAN] Server Maintenance. Standby hingga 08:30 WIB... ({now_wib.strftime('%H:%M:%S')} WIB)")
+                          for _ in range(30):
+                              if shutdown_flag: break
+                              time.sleep(1)
+                          continue
+
+                      # ------------------------------------------------------------
+                      # 2. PENGECEKAN RESET HARIAN (Tepat Jam 04:05 WIB)
+                      # ------------------------------------------------------------
+                      today_str = now_wib.strftime("%Y-%m-%d")
+                      if now_wib.hour == 4 and now_wib.minute == 5 and last_reset_date != today_str:
+                          safe_print(f"\n[RESET HARIAN] Jam 04:05 WIB. Merestart seluruh bot untuk tanggal baru...")
+                          stop_all_bots()
+                          waiting_logged.clear()
+                          last_reset_date = today_str
+                          time.sleep(10)
+
+                      # ------------------------------------------------------------
+                      # 3. SCAN FOLDER AKUN UNTUK BOT BARU
+                      # ------------------------------------------------------------
+                      daftar_file = glob.glob(os.path.join(target_dir, "*", "sm.py"))
+
+                      for f in daftar_file:
+                          if shutdown_flag or is_maintenance_time(): break
+
+                          path_folder = os.path.dirname(f)
+                          nama_akun = os.path.basename(path_folder)
+
+                          sm_ok, session_ok = is_files_ready(path_folder)
+
+                          # Jika belum ada session.json, tunggu real-time
+                          if not session_ok:
+                              if nama_akun in active_bots:
+                                  safe_print(f"\n🛑 [SISTEM] File session.json '{nama_akun}' HILANG! Mematikan bot...")
+                                  active_bots[nama_akun]['stop_event'].set()
+                                  proc = active_bots[nama_akun].get('process')
+                                  if proc and proc.poll() is None:
+                                      try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                                      except: pass
+                                  del active_bots[nama_akun]
+
+                              if nama_akun not in waiting_logged:
+                                  safe_print(f"⏳ [WAITING] Akun '{nama_akun}': menunggu file 'session.json'...")
+                                  waiting_logged.add(nama_akun)
+                              continue
+
+                          # Jika sudah lengkap
+                          if nama_akun in waiting_logged:
+                              safe_print(f"✅ [READY] Akun '{nama_akun}': file 'session.json' terdeteksi!")
+                              waiting_logged.remove(nama_akun)
+
+                          if nama_akun not in active_bots:
+                              safe_print(f"🚀 [SISTEM] Menemukan akun SIAP: {nama_akun}. Menyalakan...")
+                              stop_event = threading.Event()
+                              active_bots[nama_akun] = {'stop_event': stop_event, 'process': None}
+
+                              executor.submit(bot_worker, f, stop_event)
+                              time.sleep(5)
+
+                      # ------------------------------------------------------------
+                      # 4. DETEKSI FOLDER DIHAPUS / FILE HILANG SAAT BERJALAN
+                      # ------------------------------------------------------------
+                      for nama_akun in list(active_bots.keys()):
+                          if shutdown_flag: break
+
+                          folder_path = os.path.join(target_dir, nama_akun)
+                          folder_exists = os.path.exists(folder_path)
+                          sm_ok, session_ok = is_files_ready(folder_path) if folder_exists else (False, False)
+
+                          if not folder_exists or not session_ok:
+                              reason = "Folder DIHAPUS" if not folder_exists else "File session.json DIHAPUS"
+                              safe_print(f"\n🛑 [SISTEM] Akun '{nama_akun}': {reason}! Mematikan bot...")
+                              active_bots[nama_akun]['stop_event'].set()
+
+                              proc = active_bots[nama_akun].get('process')
+                              if proc and proc.poll() is None:
+                                  try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                                  except: pass
+
+                              del active_bots[nama_akun]
+
+                              if folder_exists:
+                                  waiting_logged.add(nama_akun)
+
+                      # ------------------------------------------------------------
+                      # 5. JEDA SCANNER UTAMA
+                      # ------------------------------------------------------------
+                      for _ in range(30):
+                          if shutdown_flag: break
+                          time.sleep(1)
+
+              except KeyboardInterrupt:
+                  print("\n[!] Monitor dihentikan manual / Timeout.")
+
+              print("\n[+] Membersihkan semua bot...")
+              stop_all_bots()
+
+              # Cetak snapshot terakhir 40 baris
+              with recent_lock:
+                  final_lines = list(recent_lines)
+              if final_lines:
+                  safe_print("\n===== FINAL LAST 40 LINES =====")
+                  for ln in final_lines:
+                      safe_print(ln)
+                  safe_print("===== END FINAL SNAPSHOT =====")
+
+              print("[+] Selesai.")
+          PYTHON
+
+          EXIT_CODE=$?
+          echo "Python exit code: $EXIT_CODE"
+
+          if [ $EXIT_CODE -eq 124 ]; then
+            echo "[+] Batas waktu 5 jam 50 menit selesai dengan sukses."
+            exit 0
+          else
+            exit $EXIT_CODE
+          fi
+
+      # ============================================================
+      # UNMOUNT & FLUSH CACHE CLEANLY
+      # ============================================================
+      - name: Unmount And Flush Cache Cleanly
+        if: always()
+        run: |
+          echo "[+] Meng-unmount Google Drive agar Rclone mem-flush cache terakhir secara bersih..."
+          fusermount -u ./drive_sf || umount ./drive_sf || exit 0
+          sleep 5
+          echo "[+] Penyimpanan ke Google Drive SELESAI PERMANEN."
